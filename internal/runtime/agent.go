@@ -250,8 +250,9 @@ type AgentConfig struct {
 	// Store optionally binds agent runs to a durable thread. When non-nil and
 	// RunInput.ThreadID is set, the agent loads prior messages from the thread
 	// before the run and appends the new transcript on success. Failed runs
-	// leave no messages, so the thread's message sequence stays valid. When
-	// nil, agent behavior is unchanged.
+	// leave no messages, so the thread's message sequence stays valid; see
+	// RecordFailedExchange to keep the request. When nil, agent behavior is
+	// unchanged.
 	Store Store
 	// RuntimeStore optionally binds agent runs to a capability-based storage
 	// adapter the application owns, without Lebro's schema, migrations, or
@@ -276,6 +277,19 @@ type AgentConfig struct {
 	// policies that only allow or deny run without durable storage. Nil
 	// preserves the existing immediate-execution behavior.
 	ToolApprovalPolicy ToolApprovalPolicy
+	// ToolDenialContinues returns a denied tool call to the model as a tool
+	// result and continues the run, whether ToolApprovalPolicy or a person
+	// denied it. The handler never starts and the denial stays on record. An
+	// expired request still fails the run. False fails the run on any denial.
+	// If the process stops after a reviewer's denial is stored, the run is not
+	// resumed, because later tools in it may already have run; start a new one.
+	// A single decision can still end the run; see
+	// ToolApprovalDecision.StopRun.
+	ToolDenialContinues bool
+	// ToolFailurePolicy decides whether the run continues after a failed tool
+	// call. Nil fails the run on the first failure. It applies equally to Run,
+	// RunStream, and ResumeToolApproval.
+	ToolFailurePolicy ToolFailurePolicy
 	// Processors are ordered, provider-neutral hooks around input, model calls,
 	// stream deltas, and terminal output. They operate independently of Policy.
 	Processors ProcessorPipeline
@@ -316,6 +330,8 @@ type Agent struct {
 	storeCaps            StoreCapabilities
 	policy               Policy
 	toolApprovalPolicy   ToolApprovalPolicy
+	toolDenialContinues  bool
+	toolFailurePolicy    ToolFailurePolicy
 	processors           ProcessorPipeline
 	instructionsResolver InstructionsResolver
 	modelResolver        ModelResolver
@@ -442,6 +458,8 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 		storeCaps:            storeCaps,
 		policy:               config.Policy,
 		toolApprovalPolicy:   config.ToolApprovalPolicy,
+		toolDenialContinues:  config.ToolDenialContinues,
+		toolFailurePolicy:    config.ToolFailurePolicy,
 		processors:           processors,
 		instructionsResolver: config.InstructionsResolver,
 		modelResolver:        config.ModelResolver,
@@ -590,6 +608,7 @@ func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 		return a.failWithPriorAttempts(runID, input, err, allAttempts)
 	}
 
+	toolFailures := input.resumeToolFailures
 	firstStep := 1
 	if input.resumeStartStep > firstStep {
 		firstStep = input.resumeStartStep
@@ -635,6 +654,9 @@ func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 			response.Accounting = a.resolveAccounting(runCtx, journal, response, attempts, request.Model)
 		}
 		journal.finishModelCall(response.Usage, response.Accounting, response.FinishReason, err)
+		if err == nil {
+			compactor.observeUsage(request, response.Usage)
+		}
 		if err != nil {
 			if cancelledErr := runCtx.Err(); cancelledErr != nil || (!isModelTimeout(err) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))) {
 				cause := preferContextError(err, cancelledErr)
@@ -755,6 +777,10 @@ func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 				emitter.terminal(runID, step, stepID, RunEventFailed, RunStatusFailed, agentErr)
 				return a.failWithAttemptsResult(runID, metadata, step, transcript, agentErr, allAttempts), agentErr
 			}
+			if resolution.Outcome == ToolApprovalDeny && a.toolDenialContinues {
+				transcript = append(transcript, a.denyToolCall(emitter, runID, step, stepID, call, false))
+				continue
+			}
 			if resolution.Outcome == ToolApprovalDeny {
 				approvalErr := &ToolApprovalError{Kind: ToolApprovalErrorDenied, RequestID: fmt.Sprintf("%s:%d:%s:%s", runID, step, stepID, call.ID), Err: ErrToolApprovalDenied}
 				agentErr := &AgentError{Kind: AgentErrorToolFailure, Step: step, Err: approvalErr}
@@ -762,7 +788,7 @@ func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 				return a.failWithAttemptsResult(runID, metadata, step, transcript, agentErr, allAttempts), agentErr
 			}
 			if resolution.Outcome == ToolApprovalRequire {
-				request, persistErr := a.suspendAgentToolApproval(runCtx, input, runID, executionID, step, stepID, metadata, transcript, toolCalls, callIndex, allAttempts, loadedCount, emitter, resolution)
+				request, persistErr := a.suspendAgentToolApproval(runCtx, input, runID, executionID, step, stepID, metadata, transcript, toolCalls, callIndex, allAttempts, loadedCount, toolFailures, emitter, resolution)
 				if persistErr != nil {
 					agentErr := &AgentError{Kind: AgentErrorProviderFailure, Step: step, Err: persistErr}
 					emitter.terminal(runID, step, stepID, RunEventFailed, RunStatusFailed, agentErr)
@@ -786,11 +812,16 @@ func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 				return a.cancelledWithAttempts(runID, transcript, metadata, step, result.Err, allAttempts)
 			}
 			if result.State != ToolExecutionSucceeded {
-				agentErr := toolExecutionAgentError(step, result)
-				emitter.terminal(runID, step, stepID, RunEventFailed, RunStatusFailed, agentErr)
-				failResult := a.failWithAttemptsResult(runID, metadata, step, transcript, agentErr, allAttempts)
-				return failResult, agentErr
+				toolFailures++
+				recovered, agentErr := a.recoverToolFailure(runCtx, ToolFailure{RunID: runID, ExecutionID: executionID, Step: step, StepID: stepID, ThreadID: input.ThreadID, ToolCallID: call.ID, ToolID: call.ToolID, State: result.State, Err: result.Err, Consecutive: toolFailures, Metadata: metadata})
+				if agentErr != nil {
+					emitter.terminal(runID, step, stepID, RunEventFailed, RunStatusFailed, agentErr)
+					return a.failWithAttemptsResult(runID, metadata, step, transcript, agentErr, allAttempts), agentErr
+				}
+				transcript[len(transcript)-1] = recovered
+				continue
 			}
+			toolFailures = 0
 		}
 	}
 
@@ -1099,6 +1130,7 @@ func (a *Agent) runStreamLoop(p streamRunParams) {
 
 	transcript := p.transcript
 	var allAttempts []ModelAttempt
+	toolFailures := 0
 
 	for step := 1; step <= a.maxSteps; step++ {
 		if err := p.ctx.Err(); err != nil {
@@ -1147,6 +1179,9 @@ func (a *Agent) runStreamLoop(p streamRunParams) {
 			response.Accounting = a.resolveAccounting(p.ctx, p.journal, response, attempts, request.Model)
 		}
 		p.journal.finishModelCall(response.Usage, response.Accounting, response.FinishReason, streamErr)
+		if streamErr == nil {
+			p.contextCompactor.observeUsage(request, response.Usage)
+		}
 		if streamErr != nil {
 			if hasPartialStreamResponse(response) {
 				transcript = append(transcript, cloneMessage(response.Message))
@@ -1252,6 +1287,10 @@ func (a *Agent) runStreamLoop(p streamRunParams) {
 				p.done <- streamOutcome{result: a.failWithAttemptsResult(p.runID, p.metadata, step, transcript, agentErr, allAttempts), err: agentErr}
 				return
 			}
+			if resolution.Outcome == ToolApprovalDeny && a.toolDenialContinues {
+				transcript = append(transcript, a.denyToolCall(p.emitter, p.runID, step, stepID, call, false))
+				continue
+			}
 			if resolution.Outcome == ToolApprovalDeny {
 				approvalErr := &ToolApprovalError{Kind: ToolApprovalErrorDenied, RequestID: fmt.Sprintf("%s:%d:%s:%s", p.runID, step, stepID, call.ID), Err: ErrToolApprovalDenied}
 				agentErr := &AgentError{Kind: AgentErrorToolFailure, Step: step, Err: approvalErr}
@@ -1260,7 +1299,7 @@ func (a *Agent) runStreamLoop(p streamRunParams) {
 				return
 			}
 			if resolution.Outcome == ToolApprovalRequire {
-				request, persistErr := a.suspendAgentToolApproval(p.ctx, p.approvalInput, p.runID, p.executionID, step, stepID, p.metadata, transcript, toolCalls, callIndex, allAttempts, p.loadedCount, p.emitter, resolution)
+				request, persistErr := a.suspendAgentToolApproval(p.ctx, p.approvalInput, p.runID, p.executionID, step, stepID, p.metadata, transcript, toolCalls, callIndex, allAttempts, p.loadedCount, toolFailures, p.emitter, resolution)
 				if persistErr != nil {
 					agentErr := &AgentError{Kind: AgentErrorProviderFailure, Step: step, Err: persistErr}
 					p.emitter.terminal(p.runID, step, stepID, RunEventFailed, RunStatusFailed, agentErr)
@@ -1286,11 +1325,17 @@ func (a *Agent) runStreamLoop(p streamRunParams) {
 				return
 			}
 			if result.State != ToolExecutionSucceeded {
-				agentErr := toolExecutionAgentError(step, result)
-				p.emitter.terminal(p.runID, step, stepID, RunEventFailed, RunStatusFailed, agentErr)
-				p.done <- streamOutcome{result: a.failWithAttemptsResult(p.runID, p.metadata, step, transcript, agentErr, allAttempts), err: agentErr}
-				return
+				toolFailures++
+				recovered, agentErr := a.recoverToolFailure(p.ctx, ToolFailure{RunID: p.runID, ExecutionID: p.executionID, Step: step, StepID: stepID, ThreadID: p.threadID, ToolCallID: call.ID, ToolID: call.ToolID, State: result.State, Err: result.Err, Consecutive: toolFailures, Metadata: p.metadata})
+				if agentErr != nil {
+					p.emitter.terminal(p.runID, step, stepID, RunEventFailed, RunStatusFailed, agentErr)
+					p.done <- streamOutcome{result: a.failWithAttemptsResult(p.runID, p.metadata, step, transcript, agentErr, allAttempts), err: agentErr}
+					return
+				}
+				transcript[len(transcript)-1] = recovered
+				continue
 			}
+			toolFailures = 0
 		}
 	}
 
@@ -2101,6 +2146,29 @@ func (a *Agent) newMessageRecords(threadID ThreadID, runID RunID, transcript []M
 	return records
 }
 
+// ensureThread creates the thread under the caller's runtime scope when it does
+// not exist yet.
+func ensureThread(ctx context.Context, repos Repositories, threadID ThreadID, now time.Time) error {
+	_, err := repos.Threads().GetThread(ctx, threadID)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("lebro: check thread for persist: %w", err)
+	}
+	scope, _ := RuntimeScopeFromContext(ctx)
+	if err := repos.Threads().CreateThread(ctx, ThreadRecord{
+		ID:        threadID,
+		Namespace: scope.Namespace,
+		OwnerID:   scope.OwnerID,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		return fmt.Errorf("lebro: create thread for persist: %w", err)
+	}
+	return nil
+}
+
 // persistRunRecords appends the new transcript messages and the run's
 // observability records — model attempts, tool executions, and events — in one
 // transaction, so a successful run commits them atomically where the store
@@ -2135,19 +2203,8 @@ func (a *Agent) persistRunRecords(ctx context.Context, threadID ThreadID, runID 
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		err := a.store.Transaction(ctx, func(ctx context.Context, repos Repositories) error {
 			if threadID != "" {
-				if _, err := repos.Threads().GetThread(ctx, threadID); errors.Is(err, ErrNotFound) {
-					scope, _ := RuntimeScopeFromContext(ctx)
-					if err := repos.Threads().CreateThread(ctx, ThreadRecord{
-						ID:        threadID,
-						Namespace: scope.Namespace,
-						OwnerID:   scope.OwnerID,
-						CreatedAt: now,
-						UpdatedAt: now,
-					}); err != nil {
-						return fmt.Errorf("lebro: create thread for persist: %w", err)
-					}
-				} else if err != nil {
-					return fmt.Errorf("lebro: check thread for persist: %w", err)
+				if err := ensureThread(ctx, repos, threadID, now); err != nil {
+					return err
 				}
 				if len(records) > 0 {
 					if err := repos.Messages().AppendMessages(ctx, records); err != nil {

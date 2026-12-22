@@ -153,6 +153,7 @@ type updateLog struct {
 	updates []recordedUpdate
 	// permission gates let tests script permission outcomes.
 	allow chan string // option id, buffered
+	asked int
 }
 
 func newUpdateLog() *updateLog {
@@ -163,6 +164,13 @@ func (l *updateLog) record(notification acp.SessionNotification) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.updates = append(l.updates, recordedUpdate{SessionID: string(notification.SessionId), Update: notification.Update})
+}
+
+// permissionRequests returns how many permission requests reached the client.
+func (l *updateLog) permissionRequests() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.asked
 }
 
 // snapshot copies the recorded updates.
@@ -267,6 +275,9 @@ func (c *clientFuncs) SessionUpdate(ctx context.Context, params acp.SessionNotif
 }
 
 func (c *clientFuncs) RequestPermission(ctx context.Context, params acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
+	c.log.mu.Lock()
+	c.log.asked++
+	c.log.mu.Unlock()
 	select {
 	case optionID := <-c.log.allow:
 		if optionID == "delayed-allow" {
@@ -316,6 +327,12 @@ func (c *clientFuncs) WaitForTerminalExit(ctx context.Context, params acp.WaitFo
 // client connection and the handles tests need to script behavior.
 func newHarness(t *testing.T, steps ...lebro.ModelResponse) *harness {
 	t.Helper()
+	return newConfiguredHarness(t, nil, steps...)
+}
+
+// newConfiguredHarness is newHarness with a hook to adjust the agent.
+func newConfiguredHarness(t *testing.T, configure func(*lebro.AgentConfig), steps ...lebro.ModelResponse) *harness {
+	t.Helper()
 
 	store := lebro.NewMemoryStore()
 	if err := store.Migrate(context.Background()); err != nil {
@@ -347,6 +364,9 @@ func newHarness(t *testing.T, steps ...lebro.ModelResponse) *harness {
 		tool:   tool,
 		model:  model,
 		events: newUpdateLog(),
+	}
+	if configure != nil {
+		configure(agentConfig)
 	}
 	h.start(t, agentConfig)
 	return h

@@ -99,6 +99,10 @@ type ToolApprovalDecision struct {
 	Decider   string    `json:"decider,omitempty"`
 	Reason    string    `json:"reason,omitempty"`
 	DecidedAt time.Time `json:"decided_at"`
+	// StopRun ends the run when this decision denies the request, even if the
+	// agent was built with ToolDenialContinues. Use it for a denial recorded
+	// because the caller went away, where no one is waiting for an answer.
+	StopRun bool `json:"stop_run,omitempty"`
 }
 
 // ToolApprovalErrorKind identifies a terminal or coordination outcome at the
@@ -189,11 +193,13 @@ type toolApprovalSnapshot struct {
 	LoadedCount   int                   `json:"loaded_count,omitempty"`
 	ModelAttempts []ModelAttempt        `json:"model_attempts,omitempty"`
 	EventSequence int                   `json:"event_sequence,omitempty"`
+	ToolFailures  int                   `json:"tool_failures,omitempty"`
 }
 
 const (
 	toolApprovalPending   = "pending"
 	toolApprovalExecuting = "executing"
+	toolApprovalDenied    = "denied"
 )
 
 func (a *Agent) evaluateToolApproval(ctx context.Context, runID RunID, executionID string, step int, stepID StepID, threadID ThreadID, call ModelToolCall, metadata map[string]string) (ToolApprovalResolution, error) {
@@ -379,7 +385,7 @@ func nextToolApprovalSnapshotSequence(ctx context.Context, snapshots WorkflowSna
 	return latest + 1, nil
 }
 
-func (a *Agent) suspendAgentToolApproval(ctx context.Context, input RunInput, runID RunID, executionID string, step int, stepID StepID, metadata map[string]string, transcript []Message, calls []ModelToolCall, callIndex int, attempts []ModelAttempt, loadedCount int, emitter *runEmitter, resolution ToolApprovalResolution) (ToolApprovalRequest, error) {
+func (a *Agent) suspendAgentToolApproval(ctx context.Context, input RunInput, runID RunID, executionID string, step int, stepID StepID, metadata map[string]string, transcript []Message, calls []ModelToolCall, callIndex int, attempts []ModelAttempt, loadedCount, toolFailures int, emitter *runEmitter, resolution ToolApprovalResolution) (ToolApprovalRequest, error) {
 	if callIndex < 0 || callIndex >= len(calls) {
 		return ToolApprovalRequest{}, errors.New("lebro: tool approval call index is out of range")
 	}
@@ -400,6 +406,7 @@ func (a *Agent) suspendAgentToolApproval(ctx context.Context, input RunInput, ru
 		LoadedCount:   loadedCount,
 		ModelAttempts: attempts,
 		EventSequence: pendingToolApprovalSuspendSequence(emitter),
+		ToolFailures:  toolFailures,
 	}
 	if err := a.persistToolApproval(ctx, state); err != nil {
 		return ToolApprovalRequest{}, err
@@ -600,9 +607,17 @@ func (a *Agent) ResumeToolApproval(ctx context.Context, decision ToolApprovalDec
 		a.emitApprovalTerminal(ctx, state, approvalErr)
 		return RunResult{ID: decision.RunID, Status: RunStatusFailed, Messages: cloneTranscript(state.Transcript), Metadata: cloneMetadata(state.Metadata), ModelAttempts: cloneModelAttempts(state.ModelAttempts)}, approvalErr
 	}
+	if !decision.Approved && a.toolDenialContinues && !decision.StopRun {
+		// The denied marker makes the decision final before the run moves on:
+		// a second decision for this request is stale and cannot execute it.
+		if err := a.transitionToolApproval(ctx, state, &decision, RunStatusRunning, toolApprovalDenied, nil); err != nil {
+			return RunResult{}, err
+		}
+		return a.resumeDecidedTool(ctx, state, false)
+	}
 	if !decision.Approved {
 		failure := &WorkflowFailureData{Kind: WorkflowErrorStepFailed, Step: state.Request.Step, StepID: state.Request.StepID, Message: ErrToolApprovalDenied.Error()}
-		if err := a.transitionToolApproval(ctx, state, &decision, RunStatusFailed, "denied", failure); err != nil {
+		if err := a.transitionToolApproval(ctx, state, &decision, RunStatusFailed, toolApprovalDenied, failure); err != nil {
 			return RunResult{}, err
 		}
 		approvalErr := &ToolApprovalError{Kind: ToolApprovalErrorDenied, RequestID: decision.RequestID, Err: ErrToolApprovalDenied}
@@ -613,7 +628,7 @@ func (a *Agent) ResumeToolApproval(ctx context.Context, decision ToolApprovalDec
 		return RunResult{}, err
 	}
 
-	return a.resumeApprovedTool(ctx, state)
+	return a.resumeDecidedTool(ctx, state, true)
 }
 
 func toolApprovalMatchesCall(state toolApprovalSnapshot) bool {
@@ -635,7 +650,11 @@ func (a *Agent) emitApprovalTerminal(ctx context.Context, state toolApprovalSnap
 	journal.flushDiagnostics(context.WithoutCancel(ctx), a.store)
 }
 
-func (a *Agent) resumeApprovedTool(ctx context.Context, state toolApprovalSnapshot) (RunResult, error) {
+// resumeDecidedTool finishes the interrupted tool batch and continues the agent
+// loop. approved applies to the reviewed call at state.CallIndex: it either
+// runs now or is answered with a denial. Later calls in the batch go through
+// the approval policy as usual.
+func (a *Agent) resumeDecidedTool(ctx context.Context, state toolApprovalSnapshot, approved bool) (RunResult, error) {
 	if state.CallIndex < 0 || state.CallIndex >= len(state.Calls) {
 		return RunResult{}, &ToolApprovalError{Kind: ToolApprovalErrorUncertain, RequestID: state.Request.ID, Err: ErrToolApprovalUncertain}
 	}
@@ -650,6 +669,10 @@ func (a *Agent) resumeApprovedTool(ctx context.Context, state toolApprovalSnapsh
 	transcript := cloneTranscript(state.Transcript)
 	for i := state.CallIndex; i < len(state.Calls); i++ {
 		call := cloneToolCallValue(state.Calls[i])
+		if i == state.CallIndex && !approved {
+			transcript = append(transcript, a.denyToolCall(emitter, state.Request.RunID, state.Request.Step, state.Request.StepID, call, true))
+			continue
+		}
 		if i > state.CallIndex {
 			if err := ctx.Err(); err != nil {
 				return a.cancelApprovalResume(ctx, emitter, journal, state, transcript, err)
@@ -658,6 +681,10 @@ func (a *Agent) resumeApprovedTool(ctx context.Context, state toolApprovalSnapsh
 			resolution, err := a.evaluateToolApproval(ctx, state.Request.RunID, executionID, state.Request.Step, state.Request.StepID, state.ThreadID, call, state.Metadata)
 			if err != nil {
 				return a.finishApprovalResume(ctx, emitter, journal, state, transcript, &AgentError{Kind: AgentErrorToolFailure, Step: state.Request.Step, Err: err})
+			}
+			if resolution.Outcome == ToolApprovalDeny && a.toolDenialContinues {
+				transcript = append(transcript, a.denyToolCall(emitter, state.Request.RunID, state.Request.Step, state.Request.StepID, call, false))
+				continue
 			}
 			if resolution.Outcome == ToolApprovalDeny {
 				return a.finishApprovalResume(ctx, emitter, journal, state, transcript, &ToolApprovalError{Kind: ToolApprovalErrorDenied, RequestID: state.Request.ID, Err: ErrToolApprovalDenied})
@@ -687,8 +714,15 @@ func (a *Agent) resumeApprovedTool(ctx context.Context, state toolApprovalSnapsh
 			return a.cancelApprovalResume(ctx, emitter, journal, state, transcript, result.Err)
 		}
 		if result.State != ToolExecutionSucceeded {
-			return a.finishApprovalResume(ctx, emitter, journal, state, transcript, toolExecutionAgentError(state.Request.Step, result))
+			state.ToolFailures++
+			recovered, agentErr := a.recoverToolFailure(ctx, ToolFailure{RunID: state.Request.RunID, ExecutionID: executionID, Step: state.Request.Step, StepID: state.Request.StepID, ThreadID: state.ThreadID, ToolCallID: call.ID, ToolID: call.ToolID, State: result.State, Err: result.Err, Consecutive: state.ToolFailures, Metadata: state.Metadata})
+			if agentErr != nil {
+				return a.finishApprovalResume(ctx, emitter, journal, state, transcript, agentErr)
+			}
+			transcript[len(transcript)-1] = recovered
+			continue
 		}
+		state.ToolFailures = 0
 	}
 	journal.flushDiagnostics(context.WithoutCancel(ctx), a.store)
 	continuationAgent := *a
@@ -740,6 +774,7 @@ func (a *Agent) resumeInput(state toolApprovalSnapshot, transcript []Message, ev
 		resumeStartStep:      state.Request.Step + 1,
 		resumeEventSequence:  eventSequence,
 		resumePriorAttempts:  cloneModelAttempts(state.ModelAttempts),
+		resumeToolFailures:   state.ToolFailures,
 		resumeSkipInputPhase: true,
 	}
 }

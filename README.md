@@ -656,8 +656,9 @@ result, err := agent.Run(context.Background(), lebro.RunInput{
 The loop prepends `Instructions` as a system message, exposes only the tool
 schemas listed in `AgentDefinition.Tools`, and appends every assistant response
 and tool result to `RunResult.Messages` in canonical order. `MaxSteps` defaults
-to `lebro.DefaultAgentMaxSteps` when zero. Failures are returned as
-`*lebro.AgentError` with a normalized `Kind`:
+to `lebro.DefaultAgentMaxSteps` when zero. A failed or denied tool call ends the
+run unless you configure [run recovery](docs/agent-run-recovery.md). Failures are
+returned as `*lebro.AgentError` with a normalized `Kind`:
 
 | Kind | Cause |
 |------|-------|

@@ -93,6 +93,9 @@ type ProcessorRun struct {
 	ThreadID ThreadID
 	Metadata map[string]string
 	Memory   *MemoryProcessorConfig
+	// MaxSteps is the run's model-call limit. A request whose Step equals it
+	// is the last one, so a tool call in its response fails the run.
+	MaxSteps int
 }
 
 // Clone returns a caller-owned copy of the run metadata.
@@ -137,6 +140,13 @@ func (r ProcessorInputResult) Clone() ProcessorInputResult {
 }
 
 // ModelRequestProcessor handles each provider-neutral model request.
+//
+// It may shorten Request.Tools to control what the model is shown at each step.
+// This does not change what the agent is allowed to run: a tool that is in the
+// agent's definition but left out of the request still executes if the model
+// calls it. Remove a tool from the definition, or deny it with a Policy, to
+// prevent its use. Tools outside the definition are never executable, even when
+// added here.
 type ModelRequestProcessor interface {
 	Processor
 	ProcessModelRequest(context.Context, ProcessorModelRequest) (ProcessorModelRequestResult, error)

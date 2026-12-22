@@ -172,6 +172,11 @@ type (
 	ToolApprovalResolution      = runtime.ToolApprovalResolution
 	ToolApprovalPolicy          = runtime.ToolApprovalPolicy
 	ToolApprovalPolicyFunc      = runtime.ToolApprovalPolicyFunc
+	ToolFailure                 = runtime.ToolFailure
+	ToolFailureDecision         = runtime.ToolFailureDecision
+	ToolFailurePolicy           = runtime.ToolFailurePolicy
+	ToolFailurePolicyFunc       = runtime.ToolFailurePolicyFunc
+	FailedExchange              = runtime.FailedExchange
 	ToolApprovalRequest         = runtime.ToolApprovalRequest
 	ToolApprovalDecision        = runtime.ToolApprovalDecision
 	ToolApprovalError           = runtime.ToolApprovalError
@@ -552,7 +557,8 @@ const (
 
 	RunEventPlugin = runtime.RunEventPlugin
 
-	DefaultAgentMaxSteps = runtime.DefaultAgentMaxSteps
+	DefaultAgentMaxSteps      = runtime.DefaultAgentMaxSteps
+	DefaultFailedExchangeNote = runtime.DefaultFailedExchangeNote
 
 	ModelErrorInvalidRequest    = runtime.ModelErrorInvalidRequest
 	ModelErrorAuthentication    = runtime.ModelErrorAuthentication

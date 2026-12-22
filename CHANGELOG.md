@@ -12,6 +12,26 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Agent runs can recover from failed and denied tool calls.
+  `AgentConfig.ToolFailurePolicy` decides whether a run continues after a
+  failed call and what the model is told in place of the raw error.
+  `AgentConfig.ToolDenialContinues` returns a denied call to the model, and
+  `ToolApprovalDecision.StopRun` ends the run for a single decision. All three
+  tool loops behave the same, and both options are off by default. The ACP
+  adapter also continues when its client rejects a request, but ends the run
+  when a request is cancelled or the client is lost. See
+  `docs/agent-run-recovery.md`.
+
+- `Agent.RecordFailedExchange` stores a failed request and a short note in its
+  thread, so later runs can refer to it.
+
+- `ProcessorRun.MaxSteps` tells processors the run's step limit. Choosing the
+  tools shown at each step with a `ModelRequestProcessor` is now documented and
+  tested behavior.
+
+- `ContextCompactionConfig.EstimateTokens` supplies an application's own input
+  token estimate.
+
 - Add the optional ACP stdio agent adapter and an example with session
   history, streamed updates, cancellation, durable tool approval, and
   session-scoped client-provided stdio MCP servers. Approval continuations
@@ -868,6 +888,14 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Context compaction no longer counts every serialized byte as a token. The
+  built-in estimate uses three bytes per token and an allowance for images and
+  PDFs, and corrects its text share from provider-reported usage during a run.
+  Text-heavy runs with `ContextCompaction` configured will usually summarize
+  later than before and accept requests they used to refuse, which a provider
+  can still reject. Very small images count for more than before. Set
+  `EstimateTokens` to keep a stricter estimate. Summary requests no longer include encoded images or PDFs.
+
 - The CI coverage gate is now a ratchet instead of a hard 100% requirement.
   `scripts/check-coverage.sh` fails when total statement coverage drops below
   the recorded baseline in `scripts/coverage-baseline`, suggests moving the
@@ -883,6 +911,10 @@ All notable changes to this project are documented in this file.
   `.gitignore` entry that matched any directory named `streaming` was removed.
 
 ### Fixed
+
+- The ACP adapter stores a denial when a turn is cancelled or the client
+  disconnects while a permission request is open. The request previously stayed
+  pending, so it could still be approved after the client had gone.
 
 - OpenAI-compatible streaming no longer emits duplicated tool calls when a
   provider repeats the `tool_calls` finish reason while trailing usage

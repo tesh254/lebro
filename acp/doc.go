@@ -50,6 +50,8 @@
 // options, cancellation, disconnect, or expiry — resumes with Approved=false
 // or abandons the run, so no unapproved handler executes. Expired requests
 // fail through the runtime's own expiry check.
+// With AgentConfig.ToolDenialContinues, only selecting the reject option lets
+// the agent go on to answer; every other unapproved outcome ends the run.
 //
 // # Security considerations
 //

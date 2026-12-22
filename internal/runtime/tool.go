@@ -45,10 +45,10 @@ const (
 	ToolExecutionPanicked      ToolExecutionState = "panicked"
 	ToolExecutionCancelled     ToolExecutionState = "cancelled"
 	ToolExecutionNotFound      ToolExecutionState = "not_found"
-	// ToolExecutionUnauthorized means a configured Policy denied the tool call
-	// before the handler ran. Err is a *ToolExecutionError that wraps a
-	// *PolicyDenial, so use errors.As / errors.Is rather than a direct type
-	// assertion on Err.
+	// ToolExecutionUnauthorized means the tool call was denied before the
+	// handler ran. Err is a *ToolExecutionError that wraps a *PolicyDenial from
+	// a configured Policy, or ErrToolApprovalDenied from tool approval, so use
+	// errors.As / errors.Is rather than a direct type assertion on Err.
 	ToolExecutionUnauthorized ToolExecutionState = "unauthorized"
 )
 
