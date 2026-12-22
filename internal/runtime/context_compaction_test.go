@@ -218,6 +218,35 @@ func TestContextEstimateLearnsFromReportedUsage(t *testing.T) {
 	disabled.observeUsage(request, ModelUsage{InputTokens: 1})
 }
 
+func TestContextEstimateLearnsTextCostOnly(t *testing.T) {
+	t.Parallel()
+	image, err := NewMessageContentParts(MessageContentPart{Type: ContentPartImage, MimeType: "image/png", Data: base64.StdEncoding.EncodeToString([]byte("image"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := ModelRequest{Model: "a", Messages: userText(strings.Repeat("x", 30_000))}
+	withImage := ModelRequest{Model: "a", Messages: append(userText(strings.Repeat("x", 30_000)), Message{Role: RoleUser, ContentParts: image})}
+	textBase, imageBase := estimateContext(text), estimateContext(withImage)
+
+	compactor := &contextCompactor{budget: ContextBudget{ContextWindowTokens: 1_000_000}}
+	// An image that costs far more than its allowance says nothing about text.
+	compactor.observeUsage(withImage, ModelUsage{InputTokens: imageBase * 4})
+	if got := compactor.estimate(text); got != textBase {
+		t.Fatalf("text estimate after an image request = %d, want %d", got, textBase)
+	}
+	// What text taught is applied to text, and the image keeps its allowance.
+	compactor.observeUsage(text, ModelUsage{InputTokens: textBase * 2})
+	if got, want := compactor.estimate(withImage), imageBase+textBase; got < want-100 || got > want+100 {
+		t.Fatalf("mixed estimate = %d, want about %d", got, want)
+	}
+	// Another model has another tokenizer.
+	other := text
+	other.Model = "b"
+	if got := compactor.estimate(other); got != textBase {
+		t.Fatalf("other model estimate = %d, want %d", got, textBase)
+	}
+}
+
 func TestContextEstimateLearningStaysWithinOneRun(t *testing.T) {
 	t.Parallel()
 	for _, mode := range agentRunModes[:2] {

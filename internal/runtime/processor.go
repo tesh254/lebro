@@ -142,10 +142,11 @@ func (r ProcessorInputResult) Clone() ProcessorInputResult {
 // ModelRequestProcessor handles each provider-neutral model request.
 //
 // It may shorten Request.Tools to control what the model is shown at each step.
-// This does not change what the agent is allowed to run: a call to an omitted
-// tool from the agent's definition still executes. Remove a tool from the
-// definition, or deny it with a Policy, to prevent its use. Tools outside the
-// definition are never executable, even when added here.
+// This does not change what the agent is allowed to run: a tool that is in the
+// agent's definition but left out of the request still executes if the model
+// calls it. Remove a tool from the definition, or deny it with a Policy, to
+// prevent its use. Tools outside the definition are never executable, even when
+// added here.
 type ModelRequestProcessor interface {
 	Processor
 	ProcessModelRequest(context.Context, ProcessorModelRequest) (ProcessorModelRequestResult, error)

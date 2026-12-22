@@ -117,10 +117,11 @@ type contextCompactor struct {
 	summarizerModel string
 	policyVersion   string
 	estimator       func(ModelRequest) int64
-	// usageRatio corrects the built-in estimate with the provider's own count
-	// from this run. Zero means no usable count has been seen. It is mutable,
-	// so every run works on its own copy; see forRun.
+	// usageRatio corrects the built-in text estimate for usageModel with the
+	// provider's own count from this run. Zero means no usable count has been
+	// seen. Both are mutable, so every run works on its own copy; see forRun.
 	usageRatio float64
+	usageModel string
 }
 
 func newContextCompactor(c *ContextCompactionConfig) (*contextCompactor, error) {
@@ -177,7 +178,13 @@ const (
 // serialized size. Providers have no shared tokenizer or media accounting, so
 // this is neither exact nor a guaranteed upper bound.
 func estimateContext(request ModelRequest) int64 {
-	var size, media int64
+	text, media := estimateContextParts(request)
+	return text + media
+}
+
+// estimateContextParts returns the text and media shares of estimateContext.
+func estimateContextParts(request ModelRequest) (text, media int64) {
+	var size int64
 	for _, m := range request.Messages {
 		raw, _ := json.Marshal(m)
 		size += int64(len(raw)) + 16
@@ -200,26 +207,27 @@ func estimateContext(request ModelRequest) int64 {
 	if request.OutputSchema != nil {
 		size += int64(len(request.OutputSchema.Schema)) + 32
 	}
-	return size/contextBytesPerToken + media + 32
+	return size/contextBytesPerToken + 32, media
 }
 
-// estimate returns the caller's estimate, or the built-in one corrected by the
-// usage seen earlier in the run.
+// estimate returns the caller's estimate, or the built-in one with its text
+// share corrected by the usage seen earlier in the run for the same model.
 func (c *contextCompactor) estimate(request ModelRequest) int64 {
 	if c.estimator != nil {
 		if tokens := c.estimator(request); tokens > 0 {
 			return tokens
 		}
 	}
-	tokens := estimateContext(request)
-	if c.usageRatio > 0 {
-		tokens = int64(math.Ceil(float64(tokens) * c.usageRatio))
+	text, media := estimateContextParts(request)
+	if c.usageRatio > 0 && request.Model == c.usageModel {
+		text = int64(math.Ceil(float64(text) * c.usageRatio))
 	}
-	return tokens
+	return text + media
 }
 
 // observeUsage compares the provider's input count with the built-in estimate
-// for the same request.
+// for the same request. The count does not separate text from media, so a
+// request with media teaches nothing about the cost of text.
 func (c *contextCompactor) observeUsage(request ModelRequest, usage ModelUsage) {
 	if c == nil || c.budget.ContextWindowTokens == 0 {
 		return
@@ -227,10 +235,12 @@ func (c *contextCompactor) observeUsage(request ModelRequest, usage ModelUsage) 
 	// Some providers report cached input separately from InputTokens, but all
 	// include it in the total.
 	reported := max(usage.InputTokens, usage.TotalTokens-usage.OutputTokens)
-	if reported <= 0 {
+	text, media := estimateContextParts(request)
+	if reported <= 0 || media > 0 {
 		return
 	}
-	ratio := float64(reported) / float64(estimateContext(request))
+	ratio := float64(reported) / float64(text)
+	c.usageModel = request.Model
 	c.usageRatio = min(max(ratio, minContextUsageRatio), maxContextUsageRatio)
 }
 

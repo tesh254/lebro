@@ -281,6 +281,8 @@ type AgentConfig struct {
 	// result and continues the run, whether ToolApprovalPolicy or a person
 	// denied it. The handler never starts and the denial stays on record. An
 	// expired request still fails the run. False fails the run on any denial.
+	// If the process stops after a reviewer's denial is stored, the run is not
+	// resumed, because later tools in it may already have run; start a new one.
 	// A single decision can still end the run; see
 	// ToolApprovalDecision.StopRun.
 	ToolDenialContinues bool

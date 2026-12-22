@@ -52,6 +52,10 @@ An expired request still fails the run. Set `ToolApprovalDecision.StopRun` when
 you record a denial for someone who has left, such as a closed session, so the
 agent does not keep working for nobody.
 
+If the process stops after a reviewer's denial is stored but before the run
+finishes, the run is not resumed and later decisions are stale. Repeating it
+automatically could run later tools twice, so start a new run.
+
 ## Keep a failed request in the thread
 
 A failed run stores no messages, so a later "try again" has nothing to refer
@@ -69,7 +73,8 @@ err := agent.RecordFailedExchange(ctx, lebro.FailedExchange{
 This stores the user messages and the note as an assistant message. The model
 reads the note on later runs, so leave internal detail out of it. Call it after
 the last attempt. Repeating the call is safe, and it does nothing if the run
-already stored messages.
+already stored messages. The built-in SQLite and Postgres stores do not keep
+`Annotations` on messages.
 
 ## Choose tools for each step
 
@@ -80,7 +85,8 @@ matches for the next step.
 The processor controls what the model is shown. It does not change what the
 agent may run:
 
-- A call to an omitted tool from the agent's definition still executes.
+- A tool that is in the agent's definition but left out of the request still
+  executes if the model calls it.
 - A tool outside the definition never executes, even when a processor adds it.
 
 To prevent a tool from running, leave it out of the definition or deny it with

@@ -118,6 +118,32 @@ func TestRecordFailedExchangeIsSafeConcurrently(t *testing.T) {
 	}
 }
 
+// A run ID may itself end like a message ID, so one run's messages must not
+// be taken for another's.
+func TestRecordFailedExchangeDistinguishesSimilarRunIDs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	question := []Message{{Role: RoleUser, Content: "q"}}
+	for _, other := range []RunID{"run-msg-1", "run-failed-1"} {
+		t.Run(string(other), func(t *testing.T) {
+			t.Parallel()
+			store := NewMemoryStore()
+			agent, _ := failedExchangeAgent(t, store, textResponse("answer"))
+			if _, err := agent.Run(ctx, RunInput{RunID: other, ThreadID: "thread", Messages: question}); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []RunID{other + "-x", "run"} {
+				if err := agent.RecordFailedExchange(ctx, FailedExchange{ThreadID: "thread", RunID: id, Messages: question}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := threadContents(t, store, "thread"); len(got) != 6 {
+				t.Fatalf("thread = %v, want three separate exchanges", got)
+			}
+		})
+	}
+}
+
 // lostRaceStore lets another worker record the exchange first and then fails
 // the caller's transaction the way a database reports a duplicate message ID.
 type lostRaceStore struct {
@@ -190,6 +216,7 @@ func TestRecordFailedExchangeRejectsInvalidInput(t *testing.T) {
 		"no messages":     {ThreadID: "thread", RunID: "run"},
 		"assistant role":  {ThreadID: "thread", RunID: "run", Messages: []Message{{Role: RoleAssistant, Content: "a"}}},
 		"tool role":       {ThreadID: "thread", RunID: "run", Messages: []Message{{Role: RoleTool, ToolCallID: "c", Content: "{}"}}},
+		"bad annotation":  {ThreadID: "thread", RunID: "run", Messages: question, Annotations: Metadata{"not-namespaced": []byte(`1`)}},
 		"invalid message": {ThreadID: "thread", RunID: "run", Messages: []Message{{Role: RoleUser, Content: "q", ToolCallID: "c"}}},
 	} {
 		if err := agent.RecordFailedExchange(ctx, exchange); err == nil {

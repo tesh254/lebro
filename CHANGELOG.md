@@ -18,7 +18,8 @@ All notable changes to this project are documented in this file.
   `AgentConfig.ToolDenialContinues` returns a denied call to the model, and
   `ToolApprovalDecision.StopRun` ends the run for a single decision. All three
   tool loops behave the same, and both options are off by default. The ACP
-  adapter continues only after an explicit rejection. See
+  adapter also continues when its client rejects a request, but ends the run
+  when a request is cancelled or the client is lost. See
   `docs/agent-run-recovery.md`.
 
 - `Agent.RecordFailedExchange` stores a failed request and a short note in its
@@ -889,10 +890,11 @@ All notable changes to this project are documented in this file.
 
 - Context compaction no longer counts every serialized byte as a token. The
   built-in estimate uses three bytes per token and an allowance for images and
-  PDFs, and corrects itself from provider-reported usage during a run. Runs
-  with `ContextCompaction` configured will summarize later than before and will
-  accept requests they used to refuse. Set `EstimateTokens` to keep a stricter
-  estimate. Summary requests no longer include encoded images or PDFs.
+  PDFs, and corrects its text share from provider-reported usage during a run.
+  Text-heavy runs with `ContextCompaction` configured will usually summarize
+  later than before and accept requests they used to refuse, which a provider
+  can still reject. Very small images count for more than before. Set
+  `EstimateTokens` to keep a stricter estimate. Summary requests no longer include encoded images or PDFs.
 
 - The CI coverage gate is now a ratchet instead of a hard 100% requirement.
   `scripts/check-coverage.sh` fails when total statement coverage drops below

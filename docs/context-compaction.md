@@ -12,9 +12,9 @@ set tighter values for smaller models.
 
 The built-in estimate divides the serialized request size by three bytes per
 token. Images count as 2,000 tokens each. PDFs count as 2,000 tokens plus one
-token for every 50 bytes of the file. After the first model call, the run
-corrects later estimates with the input count the provider reported, within a
-factor of 0.5 to 4.
+token for every 50 bytes of the file. After a model call without images or PDFs,
+the run corrects later text estimates for the same model with the input count
+the provider reported, within a factor of 0.5 to 4.
 
 This is an approximation, since providers share no tokenizer or media
 accounting. A request can be accepted here and still be rejected by the

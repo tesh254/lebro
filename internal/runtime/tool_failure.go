@@ -18,9 +18,10 @@ type ToolFailure struct {
 	ThreadID    ThreadID
 	ToolCallID  string
 	ToolID      ToolID
-	// State classifies the failure. A not_found or invalid_input call never
-	// reached its handler. For every other state the handler may have started,
-	// so an external effect may already have happened.
+	// State classifies the failure. A not_found, invalid_input, or
+	// unauthorized call never reached its handler. For every other state the
+	// handler may have started, so an external effect may already have
+	// happened.
 	State ToolExecutionState
 	Err   error
 	// Consecutive counts failed calls in a row, including this one. A

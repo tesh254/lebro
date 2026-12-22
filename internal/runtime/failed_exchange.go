@@ -23,7 +23,9 @@ type FailedExchange struct {
 	// Note is the assistant message stored after the request. The model reads
 	// it on later runs, so keep internal error detail out of it. Empty uses
 	// DefaultFailedExchangeNote.
-	Note        string
+	Note string
+	// Annotations are attached to each stored message. The built-in SQLite and
+	// Postgres stores do not keep message annotations.
 	Annotations Metadata
 }
 
@@ -53,6 +55,9 @@ func (a *Agent) RecordFailedExchange(ctx context.Context, exchange FailedExchang
 	}
 	if len(exchange.Messages) == 0 {
 		return errors.New("lebro: failed exchange requires the messages of the failed run")
+	}
+	if err := exchange.Annotations.Validate(); err != nil {
+		return fmt.Errorf("lebro: failed exchange annotations: %w", err)
 	}
 	note := exchange.Note
 	if strings.TrimSpace(note) == "" {
@@ -116,7 +121,7 @@ func runHasMessages(ctx context.Context, messages MessageRepository, threadID Th
 			return false, fmt.Errorf("lebro: check thread for run %q: %w", runID, err)
 		}
 		for _, record := range page.Records {
-			if strings.HasPrefix(record.ID, completed) || strings.HasPrefix(record.ID, failed) {
+			if hasNumericSuffix(record.ID, completed) || hasNumericSuffix(record.ID, failed) {
 				return true, nil
 			}
 		}
@@ -125,4 +130,12 @@ func runHasMessages(ctx context.Context, messages MessageRepository, threadID Th
 		}
 		cursor = page.NextCursor
 	}
+}
+
+// hasNumericSuffix reports whether id is prefix followed only by a number. A
+// plain prefix check would also match a different run whose own ID starts with
+// prefix.
+func hasNumericSuffix(id, prefix string) bool {
+	suffix, ok := strings.CutPrefix(id, prefix)
+	return ok && suffix != "" && strings.Trim(suffix, "0123456789") == ""
 }
