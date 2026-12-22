@@ -1,0 +1,21 @@
+internal/runtime/tool_failure.go
+  s_d0626fb46e992a::t_f83cb46b061872 1-102,109-126
+internal/runtime/failed_exchange.go
+  s_d0626fb46e992a::t_f266c477d8eabe 1-128
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "e8c4abbd1e4f6746ec3e68f7aa00cd4b8e808aec",
+  "prompts": {},
+  "sessions": {
+    "s_d0626fb46e992a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "afd5bc16-daf2-404a-8c65-b96d7a3fd00e",
+        "model": "unknown"
+      },
+      "human_author": "tesh254 <ewachira254@gmail.com>"
+    }
+  }
+}
