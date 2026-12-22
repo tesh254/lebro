@@ -910,6 +910,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The ACP adapter stores a denial when a turn is cancelled or the client
+  disconnects while a permission request is open. The request previously stayed
+  pending, so it could still be approved after the client had gone.
+
 - OpenAI-compatible streaming no longer emits duplicated tool calls when a
   provider repeats the `tool_calls` finish reason while trailing usage
   arrives. The accumulated builders are completed exactly once, so each

@@ -292,3 +292,159 @@ func TestCancelledApprovalIsDeniedNotStranded(t *testing.T) {
 		t.Fatalf("tool-call updates never reached failed after cancel: %v", calls)
 	}
 }
+
+func continueAfterDenial(config *lebro.AgentConfig) { config.ToolDenialContinues = true }
+
+func (h *harness) modelCalls() int {
+	h.model.mu.Lock()
+	defer h.model.mu.Unlock()
+	return h.model.calls
+}
+
+// TestRejectedToolLetsContinuingAgentAnswer asserts an explicit rejection
+// returns to the model when the agent is configured to continue.
+func TestRejectedToolLetsContinuingAgentAnswer(t *testing.T) {
+	t.Parallel()
+	h := newConfiguredHarness(t, continueAfterDenial, toolCallResponse(), textResponse("acknowledged"))
+	h.initialize(t.Context())
+	session := h.newSession(t.Context())
+	h.events.allow <- "reject"
+
+	response := h.mustPrompt(t.Context(), session, "transfer please")
+	if response.StopReason != acp.StopReasonEndTurn {
+		t.Fatalf("stop reason = %q", response.StopReason)
+	}
+	if calls := h.tool.executionCount(); calls != 0 {
+		t.Fatalf("tool executions = %d, want 0", calls)
+	}
+	if calls := h.modelCalls(); calls != 2 {
+		t.Fatalf("model calls = %d, want the agent to answer after the rejection", calls)
+	}
+}
+
+// TestUnansweredPermissionEndsContinuingAgent asserts that a permission request
+// nobody answered never starts new model work, even when denials continue.
+func TestUnansweredPermissionEndsContinuingAgent(t *testing.T) {
+	t.Parallel()
+	for name, option := range map[string]string{"dialog cancelled": "", "unknown option": "allow-always-pls"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newConfiguredHarness(t, continueAfterDenial, toolCallResponse(), textResponse("unreachable"))
+			h.initialize(t.Context())
+			session := h.newSession(t.Context())
+			h.events.allow <- option
+			if _, err := h.prompt(t.Context(), session, "transfer please"); err == nil {
+				t.Fatal("prompt error = nil, want the turn to end")
+			}
+			if calls := h.modelCalls(); calls != 1 {
+				t.Fatalf("model calls = %d, want 1", calls)
+			}
+		})
+	}
+	t.Run("turn cancelled", func(t *testing.T) {
+		t.Parallel()
+		h := newConfiguredHarness(t, continueAfterDenial, toolCallResponse(), textResponse("unreachable"))
+		h.initialize(t.Context())
+		session := h.newSession(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			_, err := h.prompt(t.Context(), session, "transfer please")
+			done <- err
+		}()
+		waitFor(t, waitTimeout, func() bool { return len(h.events.toolCalls()) > 0 })
+		if err := h.client.Cancel(t.Context(), acp.CancelNotification{SessionId: session}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(waitTimeout):
+			t.Fatal("prompt did not terminate after cancel")
+		}
+		if calls := h.modelCalls(); calls != 1 {
+			t.Fatalf("model calls = %d, want 1", calls)
+		}
+	})
+}
+
+// approvalOutcome returns the stored run status and the state and decision of
+// its approval request.
+func approvalOutcome(t *testing.T, store lebro.Store) (lebro.RunStatus, string, *lebro.ToolApprovalDecision) {
+	t.Helper()
+	runs, err := store.WorkflowRuns().ListWorkflowRuns(t.Context(), lebro.WorkflowRunFilter{}, lebro.PageRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs.Records) != 1 {
+		t.Fatalf("stored runs = %d, want 1", len(runs.Records))
+	}
+	run := runs.Records[0]
+	snapshots, err := store.WorkflowSnapshots().ListWorkflowSnapshots(t.Context(), run.ID, lebro.PageRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot struct {
+		State    string                      `json:"state"`
+		Decision *lebro.ToolApprovalDecision `json:"decision"`
+	}
+	if err := json.Unmarshal(snapshots.Records[len(snapshots.Records)-1].State, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	return run.Status, snapshot.State, snapshot.Decision
+}
+
+// TestAbandonedApprovalIsStoredAsDenied asserts that ending a turn while its
+// permission request is on screen closes the stored request. A request left
+// pending could be approved later, after the client has gone.
+func TestAbandonedApprovalIsStoredAsDenied(t *testing.T) {
+	t.Parallel()
+	stores := map[string]func(*testing.T) lebro.Store{
+		"memory": func(*testing.T) lebro.Store { return lebro.NewMemoryStore() },
+		"sqlite": func(t *testing.T) lebro.Store { return newSQLiteTestStore(t) },
+	}
+	endings := map[string]func(*testing.T, *harness, acp.SessionId){
+		"cancel": func(t *testing.T, h *harness, session acp.SessionId) {
+			if err := h.client.Cancel(t.Context(), acp.CancelNotification{SessionId: session}); err != nil {
+				t.Error(err)
+			}
+		},
+		"disconnect": func(_ *testing.T, h *harness, _ acp.SessionId) { h.hangUp() },
+	}
+	for storeName, newStore := range stores {
+		for endingName, end := range endings {
+			t.Run(storeName+"/"+endingName, func(t *testing.T) {
+				t.Parallel()
+				store := newStore(t)
+				h := newHarnessWithStore(t, store, toolCallResponse())
+				h.initialize(t.Context())
+				session := h.newSession(t.Context())
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_, _ = h.prompt(t.Context(), session, "transfer please")
+				}()
+				waitFor(t, waitTimeout, func() bool { return h.events.permissionRequests() > 0 })
+				end(t, h, session)
+				select {
+				case <-done:
+				case <-time.After(waitTimeout):
+					t.Fatal("prompt did not terminate")
+				}
+				// A disconnected client returns before the server finishes.
+				waitFor(t, waitTimeout, func() bool {
+					status, _, _ := approvalOutcome(t, store)
+					return status != lebro.RunStatusSuspended
+				})
+				status, state, decision := approvalOutcome(t, store)
+				if status != lebro.RunStatusFailed || state != "denied" || decision == nil || decision.Approved {
+					t.Fatalf("status = %q, state = %q, decision = %+v, want a stored denial", status, state, decision)
+				}
+				if calls := h.tool.executionCount(); calls != 0 {
+					t.Fatalf("tool executions = %d, want 0", calls)
+				}
+			})
+		}
+	}
+}

@@ -62,16 +62,18 @@ func isNilPolicy(policy lebro.ToolApprovalPolicy) bool {
 }
 
 // requestPermission presents the persisted request and returns the decision.
-func (p *permissionBridge) requestPermission(ctx context.Context, request *lebro.ToolApprovalRequest) (bool, string) {
+// answered is true only when the client chose one of the offered options; a
+// cancelled prompt, an unknown option, or an unreachable client is not an answer.
+func (p *permissionBridge) requestPermission(ctx context.Context, request *lebro.ToolApprovalRequest) (approved, answered bool, reason string) {
 	conn := p.server.conn()
 	sess := p.server.sessionByThread(request.ThreadID)
 	if conn == nil || sess == nil {
-		return false, "client connection unavailable"
+		return false, false, "client connection unavailable"
 	}
 	title := toolTitle(request.ToolID, request.ToolCallID)
 	kind := toolKind(request.ToolID)
 	if !json.Valid(request.Arguments) {
-		return false, "invalid persisted arguments"
+		return false, false, "invalid persisted arguments"
 	}
 	response, err := conn.RequestPermission(ctx, acp.RequestPermissionRequest{
 		SessionId: acp.SessionId(sess.id),
@@ -87,10 +89,11 @@ func (p *permissionBridge) requestPermission(ctx context.Context, request *lebro
 	})
 	if err != nil {
 		p.server.logger.Debug("acp: permission request failed", "session", sess.id, "error", err)
-		return false, "permission request failed"
+		return false, false, "permission request failed"
 	}
 	if response.Outcome.Selected != nil && response.Outcome.Selected.OptionId == "allow" {
-		return true, "approved via ACP"
+		return true, true, "approved via ACP"
 	}
-	return false, "outcome is not approval"
+	rejected := response.Outcome.Selected != nil && response.Outcome.Selected.OptionId == "reject"
+	return false, rejected, "outcome is not approval"
 }

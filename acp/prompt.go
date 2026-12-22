@@ -87,9 +87,7 @@ func (s *Server) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Prom
 	// instead of leaving the approval stranded in its pending state.
 	for waitErr == nil && result.Status == lebro.RunStatusSuspended && result.ToolApproval != nil {
 		if ctx.Err() != nil {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-			result, waitErr = s.denySuspended(cleanupCtx, sess.agent, result, "acp session ended before approval")
-			cleanupCancel()
+			result, waitErr = s.denySuspended(ctx, sess.agent, result, "acp session ended before approval")
 			break
 		}
 		resumed, resumeErr := s.resumeSuspended(ctx, sess.agent, result)
@@ -155,7 +153,7 @@ func (s *Server) resumeSuspended(ctx context.Context, agent *lebro.Agent, suspen
 		return suspended, nil
 	}
 	request := suspended.ToolApproval
-	approved, reason := bridge.requestPermission(ctx, request)
+	approved, answered, reason := bridge.requestPermission(ctx, request)
 	if !approved {
 		s.failToolCall(request)
 	}
@@ -166,6 +164,9 @@ func (s *Server) resumeSuspended(ctx context.Context, agent *lebro.Agent, suspen
 		Decider:   "acp-client",
 		Reason:    reason,
 		DecidedAt: s.agentClock().Now(),
+		// Only an explicit rejection leaves someone waiting for the agent's
+		// answer. A cancelled prompt or lost client must end the run.
+		StopRun: !answered,
 	}
 	if agent == nil {
 		return suspended, nil
@@ -179,6 +180,12 @@ func (s *Server) resumeSuspended(ctx context.Context, agent *lebro.Agent, suspen
 		// own failed update below, and stale or uncertain ones are equally
 		// terminal for this turn.
 		s.failToolCall(request)
+		if ctx.Err() != nil {
+			// The turn ended while the client was deciding, so the store may
+			// have refused the decision along with the cancelled context. A
+			// decision that did land makes this one stale and changes nothing.
+			_, _ = s.denySuspended(ctx, agent, suspended, "acp session ended before approval")
+		}
 		return result, sdkError(err)
 	}
 	return result, nil
@@ -187,8 +194,10 @@ func (s *Server) resumeSuspended(ctx context.Context, agent *lebro.Agent, suspen
 // denySuspended records a denial for a persisted approval whose presenting
 // turn was cancelled or disconnected. The runtime treats the request as
 // failed, so it cannot be resumed later, and the handler never runs. The
-// context is a short non-cancelable derivation maintained by the caller.
+// decision is stored even though the turn's context has usually ended.
 func (s *Server) denySuspended(ctx context.Context, agent *lebro.Agent, suspended lebro.RunResult, reason string) (lebro.RunResult, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
 	request := suspended.ToolApproval
 	s.failToolCall(request)
 	if agent == nil {
@@ -201,6 +210,9 @@ func (s *Server) denySuspended(ctx context.Context, agent *lebro.Agent, suspende
 		Decider:   "acp-server",
 		Reason:    reason,
 		DecidedAt: s.agentClock().Now(),
+		// The turn is over, so an agent that continues after a denial must
+		// not start new model or tool work here.
+		StopRun: true,
 	}
 	result, err := agent.ResumeToolApproval(ctx, resume)
 	if err != nil {
