@@ -150,6 +150,7 @@ type RunInput struct {
 	resumeStartStep      int
 	resumeEventSequence  int
 	resumePriorAttempts  []ModelAttempt
+	resumeToolFailures   int
 	resumeSkipInputPhase bool
 }
 

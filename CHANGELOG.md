@@ -12,6 +12,25 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Agent runs can recover from failed and denied tool calls.
+  `AgentConfig.ToolFailurePolicy` decides whether a run continues after a
+  failed call and what the model is told in place of the raw error.
+  `AgentConfig.ToolDenialContinues` returns a denied call to the model, and
+  `ToolApprovalDecision.StopRun` ends the run for a single decision. All three
+  tool loops behave the same, and both options are off by default. The ACP
+  adapter continues only after an explicit rejection. See
+  `docs/agent-run-recovery.md`.
+
+- `Agent.RecordFailedExchange` stores a failed request and a short note in its
+  thread, so later runs can refer to it.
+
+- `ProcessorRun.MaxSteps` tells processors the run's step limit. Choosing the
+  tools shown at each step with a `ModelRequestProcessor` is now documented and
+  tested behavior.
+
+- `ContextCompactionConfig.EstimateTokens` supplies an application's own input
+  token estimate.
+
 - Add the optional ACP stdio agent adapter and an example with session
   history, streamed updates, cancellation, durable tool approval, and
   session-scoped client-provided stdio MCP servers. Approval continuations
@@ -867,6 +886,13 @@ All notable changes to this project are documented in this file.
   usage, finish reasons, and error events into the neutral protocol.
 
 ### Changed
+
+- Context compaction no longer counts every serialized byte as a token. The
+  built-in estimate uses three bytes per token and an allowance for images and
+  PDFs, and corrects itself from provider-reported usage during a run. Runs
+  with `ContextCompaction` configured will summarize later than before and will
+  accept requests they used to refuse. Set `EstimateTokens` to keep a stricter
+  estimate. Summary requests no longer include encoded images or PDFs.
 
 - The CI coverage gate is now a ratchet instead of a hard 100% requirement.
   `scripts/check-coverage.sh` fails when total statement coverage drops below

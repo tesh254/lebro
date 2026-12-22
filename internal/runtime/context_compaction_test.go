@@ -2,6 +2,9 @@ package runtime
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -51,7 +54,7 @@ func TestContextCompactionSummarizesDurablePrefixWithoutChangingTranscript(t *te
 	}
 	model := newScriptedModel(textResponse("rolling summary"), textResponse("answer"))
 	summaries := &memorySummaryStore{}
-	agent, err := NewAgent(AgentConfig{Definition: AgentDefinition{ID: "compact-agent", Instructions: "help"}, Model: model, Store: store, ContextCompaction: &ContextCompactionConfig{Store: summaries, Budget: ContextBudget{ContextWindowTokens: 3000, OutputReserveTokens: 64, FutureToolReserveTokens: 64, TriggerFraction: .2, TargetFraction: .1, SummaryMaxOutputTokens: 32}}})
+	agent, err := NewAgent(AgentConfig{Definition: AgentDefinition{ID: "compact-agent", Instructions: "help"}, Model: model, Store: store, ContextCompaction: &ContextCompactionConfig{Store: summaries, Budget: ContextBudget{ContextWindowTokens: 1500, OutputReserveTokens: 64, FutureToolReserveTokens: 64, TriggerFraction: .2, TargetFraction: .1, SummaryMaxOutputTokens: 32}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,4 +112,187 @@ func mustToolCalls(t *testing.T, calls ...ModelToolCall) ModelToolCalls {
 		t.Fatal(err)
 	}
 	return value
+}
+
+// reportedUsageModel answers every request and reports the given usage.
+type reportedUsageModel struct {
+	mu        sync.Mutex
+	usage     ModelUsage
+	responses []scriptedResponse
+	calls     []ModelRequest
+}
+
+func (m *reportedUsageModel) Generate(_ context.Context, request ModelRequest) (ModelResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	response := m.responses[min(len(m.calls), len(m.responses)-1)].response
+	m.calls = append(m.calls, request)
+	response.Usage = m.usage
+	return response, nil
+}
+
+func userText(content string) []Message { return []Message{{Role: RoleUser, Content: content}} }
+
+func TestContextEstimateAcceptsRequestsThatFit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		bytes   int
+		refused bool
+	}{
+		// About 37,500 tokens of English, well inside a 128,000 token window.
+		{name: "fits", bytes: 150_000},
+		// About 150,000 tokens.
+		{name: "too large", bytes: 600_000, refused: true},
+	} {
+		for _, mode := range agentRunModes[:2] {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				t.Parallel()
+				model := newScriptedModel(textResponse("answer"))
+				agent, err := NewAgent(AgentConfig{Definition: AgentDefinition{ID: "fit"}, Model: model, Store: NewMemoryStore(), ContextCompaction: &ContextCompactionConfig{Store: &memorySummaryStore{}, Budget: ContextBudget{ContextWindowTokens: 128_000}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := mode.run(context.Background(), agent, RunInput{ThreadID: "fit", Messages: userText(strings.Repeat("word ", tc.bytes/5))})
+				var compaction *ContextCompactionError
+				if tc.refused {
+					if !errors.As(err, &compaction) || compaction.Kind != ContextCompactionInputTooLarge || len(model.calls) != 0 {
+						t.Fatalf("err = %v, model calls = %d, want refusal", err, len(model.calls))
+					}
+					return
+				}
+				if err != nil || result.Status != RunStatusSucceeded {
+					t.Fatalf("status = %q, err = %v", result.Status, err)
+				}
+			})
+		}
+	}
+}
+
+func TestContextEstimateDoesNotCountEncodedMediaAsText(t *testing.T) {
+	t.Parallel()
+	data := base64.StdEncoding.EncodeToString(make([]byte, 3_000_000))
+	parts := func(part MessageContentPart) ModelRequest {
+		encoded, err := NewMessageContentParts(part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ModelRequest{Messages: []Message{{Role: RoleUser, ContentParts: encoded}}}
+	}
+	image := estimateContext(parts(MessageContentPart{Type: ContentPartImage, MimeType: "image/png", Data: data}))
+	if image < contextImageTokens || image > contextImageTokens+200 {
+		t.Fatalf("image estimate = %d", image)
+	}
+	document := estimateContext(parts(MessageContentPart{Type: ContentPartDocument, MimeType: DocumentMimeTypePDF, Filename: "a.pdf", Data: data}))
+	if want := int64(contextDocumentTokens + 3_000_000/contextDocumentBytesPerToken); document < want || document > want+200 {
+		t.Fatalf("document estimate = %d, want about %d", document, want)
+	}
+}
+
+func TestContextEstimateLearnsFromReportedUsage(t *testing.T) {
+	t.Parallel()
+	request := ModelRequest{Messages: userText(strings.Repeat("x", 30_000))}
+	base := estimateContext(request)
+	for _, tc := range []struct {
+		name  string
+		usage ModelUsage
+		want  int64
+	}{
+		{name: "input tokens", usage: ModelUsage{InputTokens: base * 2}, want: base * 2},
+		// Anthropic reports cached input outside InputTokens. Reading only
+		// InputTokens would make a nearly full request look almost empty.
+		{name: "cached input reported separately", usage: ModelUsage{InputTokens: 10, OutputTokens: 50, CacheReadTokens: base*2 - 10, TotalTokens: base*2 + 50}, want: base * 2},
+		{name: "no usage", want: base},
+		{name: "implausibly low", usage: ModelUsage{InputTokens: 1}, want: base / 2},
+		{name: "implausibly high", usage: ModelUsage{InputTokens: base * 100}, want: base * 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compactor := &contextCompactor{budget: ContextBudget{ContextWindowTokens: 1_000_000}}
+			compactor.observeUsage(request, tc.usage)
+			if got := compactor.estimate(request); got < tc.want-1 || got > tc.want+1 {
+				t.Fatalf("estimate = %d, want %d", got, tc.want)
+			}
+		})
+	}
+	var disabled *contextCompactor
+	disabled.observeUsage(request, ModelUsage{InputTokens: 1})
+}
+
+func TestContextEstimateLearningStaysWithinOneRun(t *testing.T) {
+	t.Parallel()
+	for _, mode := range agentRunModes[:2] {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			registry, _ := newAgentTestRegistry(t)
+			// The first call reports far more tokens than estimated, so the
+			// second step of the same run no longer fits.
+			model := &reportedUsageModel{usage: ModelUsage{InputTokens: 1_000_000}, responses: []scriptedResponse{toolCallsResponse(t, lookupCall("call-1")), textResponse("unreachable")}}
+			agent, err := NewAgent(AgentConfig{
+				Definition: AgentDefinition{ID: "learn", Tools: []ToolID{"lookup"}}, Model: model, Tools: registry, Store: NewMemoryStore(),
+				ContextCompaction: &ContextCompactionConfig{Store: &memorySummaryStore{}, Summarizer: model, Budget: ContextBudget{ContextWindowTokens: 20_000}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := RunInput{ThreadID: "learn", Messages: userText(strings.Repeat("x", 12_000))}
+			_, err = mode.run(context.Background(), agent, input)
+			var compaction *ContextCompactionError
+			if !errors.As(err, &compaction) || compaction.Kind != ContextCompactionInputTooLarge || len(model.calls) != 1 {
+				t.Fatalf("err = %v, model calls = %d, want the second step refused", err, len(model.calls))
+			}
+			if agent.contextCompactor.usageRatio != 0 {
+				t.Fatal("one run changed the estimate used by others")
+			}
+		})
+	}
+}
+
+func TestContextEstimatorOverride(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		tokens  int64
+		refused bool
+	}{{tokens: 1_000_000, refused: true}, {tokens: 0}, {tokens: -1}, {tokens: 10}} {
+		t.Run(fmt.Sprint(tc.tokens), func(t *testing.T) {
+			t.Parallel()
+			model := newScriptedModel(textResponse("answer"))
+			agent, err := NewAgent(AgentConfig{Definition: AgentDefinition{ID: "override"}, Model: model, Store: NewMemoryStore(), ContextCompaction: &ContextCompactionConfig{
+				Store: &memorySummaryStore{}, Budget: ContextBudget{ContextWindowTokens: 128_000},
+				EstimateTokens: func(ModelRequest) int64 { return tc.tokens },
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = agent.Run(context.Background(), RunInput{ThreadID: "override", Messages: userText("hi")})
+			if refused := err != nil; refused != tc.refused {
+				t.Fatalf("err = %v, want refused = %v", err, tc.refused)
+			}
+		})
+	}
+}
+
+func TestContextSummarySourceOmitsMediaData(t *testing.T) {
+	t.Parallel()
+	data := base64.StdEncoding.EncodeToString([]byte("private image bytes"))
+	encoded, err := NewMessageContentParts(
+		MessageContentPart{Type: ContentPartText, Text: "compare these"},
+		MessageContentPart{Type: ContentPartImage, MimeType: "image/png", Data: data},
+		MessageContentPart{Type: ContentPartDocument, MimeType: DocumentMimeTypePDF, Filename: "report.pdf", Data: data},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := []MessageRecord{{ID: "m1", Message: Message{Role: RoleUser, ContentParts: encoded}}}
+	source := (&contextCompactor{}).summaryRequest("", records).Messages[1].Content
+	if strings.Contains(source, data) {
+		t.Fatal("summary source contains encoded media")
+	}
+	for _, want := range []string{"compare these", "image/png", "report.pdf"} {
+		if !strings.Contains(source, want) {
+			t.Errorf("summary source omits %q", want)
+		}
+	}
+	if records[0].Message.ContentParts != encoded {
+		t.Fatal("stored record was changed")
+	}
 }
