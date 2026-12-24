@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/tesh254/lebro"
+	"github.com/tesh254/lebro/internal/toolname"
 	genai "google.golang.org/genai"
 )
 
@@ -61,7 +62,7 @@ func New(config Config) (*Model, error) {
 }
 
 func (m *Model) Generate(ctx context.Context, request lebro.ModelRequest) (lebro.ModelResponse, error) {
-	model, contents, config, err := m.params(request)
+	model, contents, config, names, err := m.params(request)
 	if err != nil {
 		return lebro.ModelResponse{}, err
 	}
@@ -69,33 +70,47 @@ func (m *Model) Generate(ctx context.Context, request lebro.ModelRequest) (lebro
 	if err != nil {
 		return lebro.ModelResponse{}, m.error(ctx, err)
 	}
-	return m.response(request, result)
+	response, err := m.response(request, result)
+	if err != nil {
+		return lebro.ModelResponse{}, err
+	}
+	response.Message.ToolCalls, err = names.Restore(response.Message.ToolCalls)
+	if err != nil {
+		return lebro.ModelResponse{}, m.malformed(err)
+	}
+	return response, nil
 }
 
 // Stream uses the backend's native streamGenerateContent endpoint. It adds no
 // adapter-level total-request timeout; the caller context and the configured
 // genai client remain the sole timeout authorities.
 func (m *Model) Stream(ctx context.Context, request lebro.ModelRequest) (lebro.StreamReader, error) {
-	model, contents, config, err := m.params(request)
+	model, contents, config, names, err := m.params(request)
 	if err != nil {
 		return nil, err
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
-	r := &stream{values: make(chan lebro.StreamDelta, 8), done: make(chan struct{}), cancel: cancel, errorFn: m.error, provider: m.provider}
+	r := &stream{values: make(chan lebro.StreamDelta, 8), done: make(chan struct{}), cancel: cancel, errorFn: m.error, provider: m.provider, names: names}
 	go r.run(streamCtx, request, m.client.Models.GenerateContentStream(streamCtx, model, contents, config))
 	return r, nil
 }
 
-func (m *Model) params(request lebro.ModelRequest) (string, []*genai.Content, *genai.GenerateContentConfig, error) {
+// params maps the neutral request onto a generate-content request. The returned
+// names translate the function names it carries back to the caller's tool IDs.
+func (m *Model) params(request lebro.ModelRequest) (string, []*genai.Content, *genai.GenerateContentConfig, toolname.Names, error) {
 	if err := request.Validate(); err != nil {
-		return "", nil, nil, m.invalid(err)
+		return "", nil, nil, nil, m.invalid(err)
+	}
+	request, names, err := toolname.Map(request, validToolName)
+	if err != nil {
+		return "", nil, nil, nil, m.invalid(err)
 	}
 	model := request.Model
 	if model == "" {
 		model = m.model
 	}
 	if model == "" {
-		return "", nil, nil, m.invalid(errors.New("lebro: model is required"))
+		return "", nil, nil, nil, m.invalid(errors.New("lebro: model is required"))
 	}
 	config := &genai.GenerateContentConfig{}
 	if request.MaxOutputTokens > 0 {
@@ -106,7 +121,7 @@ func (m *Model) params(request lebro.ModelRequest) (string, []*genai.Content, *g
 		config.MaxOutputTokens = int32(maxOutput)
 	}
 	if thinking, err := geminiThinkingConfig(model, request.Reasoning); err != nil {
-		return "", nil, nil, m.invalid(err)
+		return "", nil, nil, nil, m.invalid(err)
 	} else {
 		config.ThinkingConfig = thinking
 	}
@@ -123,14 +138,14 @@ func (m *Model) params(request lebro.ModelRequest) (string, []*genai.Content, *g
 		case lebro.RoleUser:
 			content, err := geminiUserContent(message)
 			if err != nil {
-				return "", nil, nil, m.invalid(err)
+				return "", nil, nil, nil, m.invalid(err)
 			}
 			contents = append(contents, content)
 		case lebro.RoleAssistant:
 			parts := []*genai.Part{}
 			reasoning, err := geminiReasoningParts(message.Reasoning)
 			if err != nil {
-				return "", nil, nil, m.invalid(err)
+				return "", nil, nil, nil, m.invalid(err)
 			}
 			parts = append(parts, reasoning...)
 			if message.Content != "" {
@@ -139,7 +154,7 @@ func (m *Model) params(request lebro.ModelRequest) (string, []*genai.Content, *g
 			for _, call := range message.ToolCalls.Values() {
 				var args map[string]any
 				if err := json.Unmarshal(call.Arguments, &args); err != nil {
-					return "", nil, nil, m.invalid(err)
+					return "", nil, nil, nil, m.invalid(err)
 				}
 				callNames[call.ID] = string(call.ToolID)
 				parts = append(parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: call.ID, Name: string(call.ToolID), Args: args}})
@@ -148,7 +163,7 @@ func (m *Model) params(request lebro.ModelRequest) (string, []*genai.Content, *g
 		case lebro.RoleTool:
 			name := callNames[message.ToolCallID]
 			if name == "" {
-				return "", nil, nil, m.invalid(fmt.Errorf("lebro: %s tool result has no matching tool call", m.provider))
+				return "", nil, nil, nil, m.invalid(fmt.Errorf("lebro: %s tool result has no matching tool call", m.provider))
 			}
 			contents = append(contents, genai.NewContentFromParts([]*genai.Part{
 				{FunctionResponse: &genai.FunctionResponse{ID: message.ToolCallID, Name: name, Response: map[string]any{"result": message.Content}}},
@@ -161,7 +176,7 @@ func (m *Model) params(request lebro.ModelRequest) (string, []*genai.Content, *g
 			var schema any = map[string]any{"type": "object"}
 			if len(tool.InputSchema) > 0 {
 				if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
-					return "", nil, nil, m.invalid(err)
+					return "", nil, nil, nil, m.invalid(err)
 				}
 			}
 			declarations = append(declarations, &genai.FunctionDeclaration{Name: string(tool.ID), Description: tool.Description, ParametersJsonSchema: schema})
@@ -171,12 +186,29 @@ func (m *Model) params(request lebro.ModelRequest) (string, []*genai.Content, *g
 	if request.OutputSchema != nil {
 		var schema any
 		if err := json.Unmarshal(request.OutputSchema.Schema, &schema); err != nil {
-			return "", nil, nil, m.invalid(err)
+			return "", nil, nil, nil, m.invalid(err)
 		}
 		config.ResponseMIMEType = "application/json"
 		config.ResponseJsonSchema = schema
 	}
-	return model, contents, config, nil
+	return model, contents, config, names, nil
+}
+
+// maxToolNameLength is the shorter of the two limits Google documents: Vertex
+// AI's function-calling reference says 64, the API schemas say 128.
+const maxToolNameLength = 64
+
+// validToolName reports whether both Gemini-protocol backends document name as
+// acceptable everywhere it is sent. The rules differ, so this is their strictest
+// combination: Vertex AI requires a leading letter or underscore, and the
+// Gemini API allows dots and colons in a declaration but not in the function
+// calls and responses that replay it.
+func validToolName(name string) bool {
+	if !toolname.Portable(name, maxToolNameLength) {
+		return false
+	}
+	first := name[0]
+	return first == '_' || first >= 'a' && first <= 'z' || first >= 'A' && first <= 'Z'
 }
 
 // geminiUserContent maps a user message onto ordered generate-content parts,
@@ -462,7 +494,9 @@ type stream struct {
 	cancel   context.CancelFunc
 	errorFn  func(context.Context, error) error
 	provider string
-	once     sync.Once
+	// names translates streamed function names back to the caller's tool IDs.
+	names toolname.Names
+	once  sync.Once
 }
 
 func (r *stream) send(delta lebro.StreamDelta) bool {
@@ -545,7 +579,7 @@ func (r *stream) run(ctx context.Context, request lebro.ModelRequest, sequence f
 						failed = true
 						return false
 					}
-					if !r.send(lebro.StreamDelta{ToolCall: &lebro.ModelToolCall{ID: call.ID, ToolID: lebro.ToolID(call.Name), Arguments: args}}) {
+					if !r.send(lebro.StreamDelta{ToolCall: &lebro.ModelToolCall{ID: call.ID, ToolID: r.names.ID(call.Name), Arguments: args}}) {
 						return false
 					}
 				}

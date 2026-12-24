@@ -92,7 +92,7 @@ func TestStreamRunPreservesOrderedContentParts(t *testing.T) {
 func TestProviderContractFixturesBuildRequests(t *testing.T) {
 	model := newMappingModel("fixture-model")
 	for _, fixture := range testkit.ProviderContractCases() {
-		if _, _, _, err := model.params(fixture.Request); err != nil {
+		if _, _, _, _, err := model.params(fixture.Request); err != nil {
 			t.Fatalf("%s: %v", fixture.Name, err)
 		}
 	}
@@ -187,7 +187,7 @@ func TestReasoningConfigMapsByGeminiGenerationAndReplaysSignatures(t *testing.T)
 	}
 
 	model := newMappingModel("gemini-2.5-flash")
-	_, contents, _, err := model.params(lebro.ModelRequest{Messages: []lebro.Message{{
+	_, contents, _, _, err := model.params(lebro.ModelRequest{Messages: []lebro.Message{{
 		Role:      lebro.RoleAssistant,
 		Reasoning: lebro.ModelReasoning{Details: lebro.NewModelReasoningDetails(json.RawMessage(`[{"text":"check","thought_signature":"b3BhcXVl"}]`))},
 		Content:   "answer",

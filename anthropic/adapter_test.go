@@ -155,7 +155,7 @@ func TestProviderContractFixturesBuildRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, fixture := range testkit.ProviderContractCases() {
-		if _, err := model.params(fixture.Request); err != nil {
+		if _, _, err := model.params(fixture.Request); err != nil {
 			t.Fatalf("%s: %v", fixture.Name, err)
 		}
 	}
@@ -224,7 +224,7 @@ func TestReasoningParamsMapBudgetsAndReplayOpaqueBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	params, err := model.params(lebro.ModelRequest{
+	params, _, err := model.params(lebro.ModelRequest{
 		Reasoning: lebro.ReasoningConfig{Effort: lebro.ReasoningMedium},
 		Messages: []lebro.Message{{
 			Role:      lebro.RoleAssistant,
@@ -249,7 +249,7 @@ func TestReasoningParamsMapBudgetsAndReplayOpaqueBlocks(t *testing.T) {
 		t.Fatalf("replayed assistant turn lost thinking signature: %s", encoded)
 	}
 
-	params, err = model.params(lebro.ModelRequest{
+	params, _, err = model.params(lebro.ModelRequest{
 		Reasoning: lebro.ReasoningConfig{Effort: lebro.ReasoningOff},
 		Messages: []lebro.Message{{
 			Role:      lebro.RoleAssistant,

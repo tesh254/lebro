@@ -13,4 +13,7 @@
 // displayable thinking text is exposed through the neutral message field.
 // Unsigned thinking from a compatible provider is display-only and not
 // replayed.
+//
+// A tool ID that Anthropic does not accept as a tool name, such as one with a
+// dot, is sent under a derived name. Returned calls carry the original ID.
 package anthropic

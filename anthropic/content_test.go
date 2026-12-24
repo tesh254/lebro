@@ -58,7 +58,7 @@ func TestParamsMapsMessageContentParts(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			params, err := model.params(lebro.ModelRequest{Model: "fixture-model", Messages: []lebro.Message{test.message}})
+			params, _, err := model.params(lebro.ModelRequest{Model: "fixture-model", Messages: []lebro.Message{test.message}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -125,7 +125,7 @@ func TestParamsKeepsLegacyTextBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	params, err := model.params(lebro.ModelRequest{Model: "fixture-model", Messages: []lebro.Message{{Role: lebro.RoleUser, Content: "hi"}}})
+	params, _, err := model.params(lebro.ModelRequest{Model: "fixture-model", Messages: []lebro.Message{{Role: lebro.RoleUser, Content: "hi"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestParamsRejectsUnsupportedImageMediaType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = model.params(lebro.ModelRequest{Model: "fixture-model", Messages: []lebro.Message{{Role: lebro.RoleUser, ContentParts: parts}}})
+	_, _, err = model.params(lebro.ModelRequest{Model: "fixture-model", Messages: []lebro.Message{{Role: lebro.RoleUser, ContentParts: parts}}})
 	modelErr, ok := err.(*lebro.ModelError)
 	if !ok || modelErr.Kind != lebro.ModelErrorInvalidRequest {
 		t.Fatalf("error = %v, want invalid-request model error", err)
