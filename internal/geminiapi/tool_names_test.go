@@ -115,6 +115,9 @@ func TestToolNamesAreAcceptedAndRestored(t *testing.T) {
 					}
 				}
 			}
+			if !strings.HasPrefix(calls["old-1"], "lebro_knowledge_search_") {
+				t.Errorf("history call old-1 was sent as %q, want a name derived from %q", calls["old-1"], retired)
+			}
 			if len(calls) != 2 || calls["old-0"] != offered[0].Name {
 				t.Errorf("history calls = %v, want old-0 to use the offered name %q", calls, offered[0].Name)
 			}
