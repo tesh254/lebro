@@ -17,6 +17,7 @@ import (
 	claude "github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/tesh254/lebro"
+	"github.com/tesh254/lebro/internal/toolname"
 )
 
 const (
@@ -24,6 +25,8 @@ const (
 	openRouterProviderName       = "openrouter"
 	defaultBaseURL               = "https://api.anthropic.com"
 	defaultMaxTokens       int64 = 4096
+	// maxToolNameLength is the longest tool name the Messages API accepts.
+	maxToolNameLength = 128
 )
 
 // Config configures an adapter for the Anthropic Messages API or any endpoint
@@ -164,7 +167,7 @@ func New(config Config) (*Model, error) {
 }
 
 func (m *Model) Generate(ctx context.Context, request lebro.ModelRequest) (lebro.ModelResponse, error) {
-	params, err := m.params(request)
+	params, names, err := m.params(request)
 	if err != nil {
 		return lebro.ModelResponse{}, err
 	}
@@ -182,7 +185,15 @@ func (m *Model) Generate(ctx context.Context, request lebro.ModelRequest) (lebro
 	if err != nil {
 		return lebro.ModelResponse{}, m.error(ctx, err)
 	}
-	return m.response(request, response)
+	mapped, err := m.response(request, response)
+	if err != nil {
+		return lebro.ModelResponse{}, err
+	}
+	mapped.Message.ToolCalls, err = names.Restore(mapped.Message.ToolCalls)
+	if err != nil {
+		return lebro.ModelResponse{}, m.malformed(err)
+	}
+	return mapped, nil
 }
 
 // Stream delivers native Messages API text chunks and complete tool calls. It
@@ -190,26 +201,32 @@ func (m *Model) Generate(ctx context.Context, request lebro.ModelRequest) (lebro
 // adds no total-request timeout, so stream lifetime is controlled by the
 // caller context and any timeout configured on the supplied HTTP client.
 func (m *Model) Stream(ctx context.Context, request lebro.ModelRequest) (lebro.StreamReader, error) {
-	params, err := m.params(request)
+	params, names, err := m.params(request)
 	if err != nil {
 		return nil, err
 	}
 	stream := m.client.Messages.NewStreaming(ctx, params)
-	reader := &anthropicStream{stream: stream, values: make(chan lebro.StreamDelta, 8), done: make(chan struct{}), errorFn: m.error, provider: string(m.ProviderID()), pricingDomain: m.pricingDomain}
+	reader := &anthropicStream{stream: stream, values: make(chan lebro.StreamDelta, 8), done: make(chan struct{}), errorFn: m.error, provider: string(m.ProviderID()), pricingDomain: m.pricingDomain, names: names}
 	reader.start(ctx, request)
 	return reader, nil
 }
 
-func (m *Model) params(request lebro.ModelRequest) (claude.MessageNewParams, error) {
+// params maps the neutral request onto a Messages API request. The returned
+// names translate the tool names it carries back to the caller's tool IDs.
+func (m *Model) params(request lebro.ModelRequest) (claude.MessageNewParams, toolname.Names, error) {
 	if err := request.Validate(); err != nil {
-		return claude.MessageNewParams{}, m.invalid(err)
+		return claude.MessageNewParams{}, nil, m.invalid(err)
+	}
+	request, names, err := toolname.Map(request, validToolName)
+	if err != nil {
+		return claude.MessageNewParams{}, nil, m.invalid(err)
 	}
 	model := request.Model
 	if model == "" {
 		model = m.model
 	}
 	if model == "" {
-		return claude.MessageNewParams{}, m.invalid(errors.New("lebro: model is required"))
+		return claude.MessageNewParams{}, nil, m.invalid(errors.New("lebro: model is required"))
 	}
 	params := claude.MessageNewParams{Model: claude.Model(model), MaxTokens: m.maxTokens}
 	if request.MaxOutputTokens > 0 {
@@ -217,7 +234,7 @@ func (m *Model) params(request lebro.ModelRequest) (claude.MessageNewParams, err
 	}
 	replayThinking := false
 	if thinking, err := m.reasoningParams(request.Reasoning, params.MaxTokens); err != nil {
-		return claude.MessageNewParams{}, m.invalid(err)
+		return claude.MessageNewParams{}, nil, m.invalid(err)
 	} else if thinking != nil {
 		params.Thinking = *thinking
 		replayThinking = thinking.OfEnabled != nil
@@ -229,7 +246,7 @@ func (m *Model) params(request lebro.ModelRequest) (claude.MessageNewParams, err
 		case lebro.RoleUser:
 			blocks, err := anthropicUserBlocks(message)
 			if err != nil {
-				return claude.MessageNewParams{}, m.invalid(err)
+				return claude.MessageNewParams{}, nil, m.invalid(err)
 			}
 			params.Messages = append(params.Messages, claude.NewUserMessage(blocks...))
 		case lebro.RoleAssistant:
@@ -237,7 +254,7 @@ func (m *Model) params(request lebro.ModelRequest) (claude.MessageNewParams, err
 			if replayThinking {
 				thinking, err := anthropicReasoningBlocks(message.Reasoning)
 				if err != nil {
-					return claude.MessageNewParams{}, m.invalid(err)
+					return claude.MessageNewParams{}, nil, m.invalid(err)
 				}
 				blocks = append(blocks, thinking...)
 			}
@@ -247,7 +264,7 @@ func (m *Model) params(request lebro.ModelRequest) (claude.MessageNewParams, err
 			for _, call := range message.ToolCalls.Values() {
 				var input any
 				if err := json.Unmarshal(call.Arguments, &input); err != nil {
-					return claude.MessageNewParams{}, m.invalid(err)
+					return claude.MessageNewParams{}, nil, m.invalid(err)
 				}
 				blocks = append(blocks, claude.NewToolUseBlock(call.ID, input, string(call.ToolID)))
 			}
@@ -260,7 +277,7 @@ func (m *Model) params(request lebro.ModelRequest) (claude.MessageNewParams, err
 		schema := map[string]any{}
 		if len(tool.InputSchema) > 0 {
 			if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
-				return claude.MessageNewParams{}, m.invalid(err)
+				return claude.MessageNewParams{}, nil, m.invalid(err)
 			}
 		}
 		params.Tools = append(params.Tools, claude.ToolUnionParam{OfTool: &claude.ToolParam{
@@ -271,11 +288,17 @@ func (m *Model) params(request lebro.ModelRequest) (claude.MessageNewParams, err
 	if request.OutputSchema != nil {
 		var schema map[string]any
 		if err := json.Unmarshal(request.OutputSchema.Schema, &schema); err != nil {
-			return claude.MessageNewParams{}, m.invalid(err)
+			return claude.MessageNewParams{}, nil, m.invalid(err)
 		}
 		params.OutputConfig = claude.OutputConfigParam{Format: claude.JSONOutputFormatParam{Schema: schema}}
 	}
-	return params, nil
+	return params, names, nil
+}
+
+// validToolName reports whether name matches the rule Anthropic documents for
+// tool names: ^[a-zA-Z0-9_-]{1,128}$.
+func validToolName(name string) bool {
+	return toolname.Portable(name, maxToolNameLength)
 }
 
 // anthropicUserImageMediaTypes is the static, documented set of image media
@@ -556,6 +579,8 @@ type anthropicStream struct {
 	// provider labels stream-level errors; pricingDomain labels accounting.
 	provider      string
 	pricingDomain lebro.PricingDomain
+	// names translates streamed tool names back to the caller's tool IDs.
+	names toolname.Names
 }
 
 func (r *anthropicStream) send(delta lebro.StreamDelta) bool {
@@ -586,7 +611,7 @@ func (r *anthropicStream) start(ctx context.Context, request lebro.ModelRequest)
 				accounting = unavailableAccounting(r.pricingDomain, event.Message.ID, event.Message.Usage)
 			case "content_block_start":
 				if event.ContentBlock.Type == "tool_use" {
-					tools[event.Index] = &lebro.ModelToolCall{ID: event.ContentBlock.ID, ToolID: lebro.ToolID(event.ContentBlock.Name)}
+					tools[event.Index] = &lebro.ModelToolCall{ID: event.ContentBlock.ID, ToolID: r.names.ID(event.ContentBlock.Name)}
 				}
 				if event.ContentBlock.Type == "thinking" {
 					thinking[event.Index] = &strings.Builder{}

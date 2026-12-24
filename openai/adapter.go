@@ -197,17 +197,9 @@ func (m *Model) Generate(ctx context.Context, request lebro.ModelRequest) (lebro
 	if err != nil {
 		return lebro.ModelResponse{}, m.malformedResponse(err.Error(), err)
 	}
-	calls := response.Message.ToolCalls.Values()
-	for i := range calls {
-		if id, ok := toolNames[string(calls[i].ToolID)]; ok {
-			calls[i].ToolID = id
-		}
-	}
-	if len(calls) > 0 {
-		response.Message.ToolCalls, err = lebro.NewModelToolCalls(calls...)
-		if err != nil {
-			return lebro.ModelResponse{}, m.malformedResponse(err.Error(), err)
-		}
+	response.Message.ToolCalls, err = toolNames.Restore(response.Message.ToolCalls)
+	if err != nil {
+		return lebro.ModelResponse{}, m.malformedResponse(err.Error(), err)
 	}
 	if err := response.Validate(); err != nil {
 		return lebro.ModelResponse{}, m.malformedResponse(err.Error(), err)
@@ -924,7 +916,7 @@ func (m *Model) Stream(ctx context.Context, request lebro.ModelRequest) (lebro.S
 	}
 
 	reader := newSSEStreamReader(resp, ctx, cancel, m, request.OutputSchema)
-	return &toolNameReader{StreamReader: reader, names: toolNames}, nil
+	return toolNames.Reader(reader), nil
 }
 
 func (m *Model) buildStreamingRequestBody(request lebro.ModelRequest) ([]byte, error) {

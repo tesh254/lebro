@@ -912,6 +912,15 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Tool IDs that Anthropic, Gemini, or Vertex AI do not accept as names, such as
+  `web.extract`, no longer reach the provider unchanged. These adapters now send
+  an accepted name and translate returned calls back, in `Generate` and
+  `Stream`, as the OpenAI-compatible adapter already did. Applications and
+  stored history keep the original tool ID. For Gemini and Vertex AI this also
+  covers IDs that start with a digit or a dash, such as many UUIDs, and IDs
+  longer than 64 characters. The names sent by the OpenAI-compatible adapter are
+  unchanged.
+
 - The ACP adapter stores a denial when a turn is cancelled or the client
   disconnects while a permission request is open. The request previously stayed
   pending, so it could still be approved after the client had gone.

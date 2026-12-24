@@ -47,7 +47,7 @@ func TestParamsMapsMessageContentParts(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, contents, _, err := model.params(lebro.ModelRequest{Model: "fixture-model", Messages: []lebro.Message{test.message}})
+			_, contents, _, _, err := model.params(lebro.ModelRequest{Model: "fixture-model", Messages: []lebro.Message{test.message}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -68,7 +68,7 @@ func TestParamsMapsMessageContentParts(t *testing.T) {
 // The legacy text-only request must keep its single text part shape.
 func TestParamsKeepsLegacyTextPart(t *testing.T) {
 	model := newMappingModel("fixture-model")
-	_, contents, _, err := model.params(lebro.ModelRequest{Model: "fixture-model", Messages: []lebro.Message{{Role: lebro.RoleUser, Content: "hi"}}})
+	_, contents, _, _, err := model.params(lebro.ModelRequest{Model: "fixture-model", Messages: []lebro.Message{{Role: lebro.RoleUser, Content: "hi"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

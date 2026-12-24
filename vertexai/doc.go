@@ -18,4 +18,8 @@
 // No API keys are accepted or logged, and errors never include credentials;
 // HTTPClient is the one escape hatch — when set, the caller owns
 // authentication.
+//
+// A tool ID that Google does not accept as a function name, such as one with a
+// dot or a leading digit, is sent under a derived name. Returned calls carry
+// the original ID.
 package vertexai

@@ -6,4 +6,8 @@
 // Gemini 2.5 maps ReasoningConfig onto token budgets, while newer Gemini models
 // map supported tiers onto thinking levels. Thought text and opaque thought
 // signatures are retained for safe multi-turn replay.
+//
+// A tool ID that Google does not accept as a function name, such as one with a
+// dot or a leading digit, is sent under a derived name. Returned calls carry
+// the original ID.
 package gemini

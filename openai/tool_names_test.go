@@ -124,3 +124,34 @@ func TestToolNameAliasesAvoidReservedNames(t *testing.T) {
 		t.Fatalf("tool aliases collide: %#v", second.Tools)
 	}
 }
+
+// Names already sent to providers must not change: they appear in cached
+// prompts, and a new name for the same tool would invalidate them.
+func TestToolNameAliasesAreStable(t *testing.T) {
+	want := map[lebro.ToolID]lebro.ToolID{
+		"web.extract":                          "lebro_web_extract_cbab5be7074a0a40f13a",
+		"memory.write":                         "lebro_memory_write_810a49fbbf763562308c",
+		"knowledge.search":                     "lebro_knowledge_search_f2405c6159c995e81b28",
+		"café/ünï tool":                        "lebro_caf___n__tool_52dc5298eb27a49b9c5f",
+		lebro.ToolID(strings.Repeat("x", 80)):  "lebro_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_d929cdeea7e6a0f46b59",
+		"plain_name":                           "plain_name",
+		"0b8f6a52-6d0e-4a55-9a55-3f5f6b0c7d11": "0b8f6a52-6d0e-4a55-9a55-3f5f6b0c7d11",
+	}
+	for id, name := range want {
+		mapped, _, err := mapToolNames(lebro.ModelRequest{Tools: []lebro.ToolDefinition{{ID: id}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := mapped.Tools[0].ID; got != name {
+			t.Errorf("name for %q = %q, want %q", id, got, name)
+		}
+	}
+	// The fallback used when another tool already has the first alias.
+	mapped, _, err := mapToolNames(lebro.ModelRequest{Tools: []lebro.ToolDefinition{{ID: "web.extract"}, {ID: want["web.extract"]}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mapped.Tools[0].ID; got != "lebro_cbab5be7074a0a40f13a5994a3dec9f994e947ae1796ebbd_1" {
+		t.Errorf("fallback name = %q", got)
+	}
+}
